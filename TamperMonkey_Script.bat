@@ -1,17 +1,20 @@
 // ==UserScript==
-// @name         Weblecture V4
+// @name         Weblecture V6
 // @namespace    http://tampermonkey.net/
-// @version      4
+// @version      6
 // @description  try to take over the world!
 // @author       You
 // @match        https://*/*
 // @icon         data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==
-// @grant        none
+// @grant        GM_registerMenuCommand
+// @run-at       document-start
 // ==/UserScript==
 
 // === BrightSpace DEV TOOLS ===
 (function () {
     const found = { video: null, audio: null };
+    const seen = new Set();
+    let dialogOpen = false;
 
     // ---------- UI ----------
     function showChoiceDialog(callback) {
@@ -68,6 +71,7 @@
         `;
         overlay.appendChild(card);
         document.body.appendChild(overlay);
+        dialogOpen = true;
 
         const skipBox = card.querySelector("#skip-break");
         const fields = card.querySelector("#break-fields");
@@ -75,7 +79,10 @@
             fields.style.display = skipBox.checked ? "block" : "none";
         });
 
-        const close = () => overlay.remove();
+        const close = () => {
+            overlay.remove();
+            dialogOpen = false;
+        };
         const getTimes = () => ({
             skip: skipBox.checked,
             start: (card.querySelector("#break-start").value || "").trim(),
@@ -119,12 +126,15 @@
         ].join("\r\n") + "\r\n";
     }
 
+    // HH:MM:SS -> seconds (colons would be read as option separators inside ffmpeg filters)
+    const toSeconds = (t) => t.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+
     function genM4A(audioUrl, out, skip, start, end) {
         const L = [];
         if (skip) {
             L.push("ffmpeg ^");
             L.push(`-i "${audioUrl}" ^`);
-            L.push(`-filter_complex "[0:a]atrim=0:${start},asetpts=N/SR/TB[a0];[0:a]atrim=${end},asetpts=N/SR/TB[a1];[a0][a1]concat=n=2:v=0:a=1[outa]" ^`);
+            L.push(`-filter_complex "[0:a]atrim=end=${toSeconds(start)},asetpts=N/SR/TB[a0];[0:a]atrim=start=${toSeconds(end)},asetpts=N/SR/TB[a1];[a0][a1]concat=n=2:v=0:a=1[outa]" ^`);
             L.push(`-map "[outa]" -c:a aac -b:a 160k ^`);
             L.push(`"${out}"`);
         } else {
@@ -143,7 +153,7 @@
             // Accurate middle-cut on video; re-encode H.264
             L.push("ffmpeg ^");
             L.push(`-i "${videoUrl}" ^`);
-            L.push(`-filter_complex "[0:v]trim=0:${start},setpts=PTS-STARTPTS[v0];[0:v]trim=${end},setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0[outv]" ^`);
+            L.push(`-filter_complex "[0:v]trim=end=${toSeconds(start)},setpts=PTS-STARTPTS[v0];[0:v]trim=start=${toSeconds(end)},setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0[outv]" ^`);
             L.push(`-map "[outv]" -c:v libx264 -preset veryfast -crf 23 ^`);
             L.push(`"${out}"`);
         } else {
@@ -157,15 +167,17 @@
 
     function genMP4(videoUrl, audioUrl, out, skip, start, end) {
         const L = [];
+        const single = videoUrl === audioUrl; // one MP4 holding both streams
+        const a = single ? 0 : 1;             // ffmpeg input index of the audio
         if (skip) {
             // Accurate mid-cut on both (re-encode)
             L.push("ffmpeg ^");
             L.push(`-i "${videoUrl}" ^`);
-            L.push(`-i "${audioUrl}" ^`);
-            L.push(`-filter_complex "[0:v]trim=0:${start},setpts=PTS-STARTPTS[v0];` +
-                   `[1:a]atrim=0:${start},asetpts=PTS-STARTPTS[a0];` +
-                   `[0:v]trim=${end},setpts=PTS-STARTPTS[v1];` +
-                   `[1:a]atrim=${end},asetpts=PTS-STARTPTS[a1];` +
+            if (!single) L.push(`-i "${audioUrl}" ^`);
+            L.push(`-filter_complex "[0:v]trim=end=${toSeconds(start)},setpts=PTS-STARTPTS[v0];` +
+                   `[${a}:a]atrim=end=${toSeconds(start)},asetpts=PTS-STARTPTS[a0];` +
+                   `[0:v]trim=start=${toSeconds(end)},setpts=PTS-STARTPTS[v1];` +
+                   `[${a}:a]atrim=start=${toSeconds(end)},asetpts=PTS-STARTPTS[a1];` +
                    `[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]" ^`);
             L.push(`-map "[outv]" -map "[outa]" -c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 160k ^`);
             L.push(`"${out}"`);
@@ -173,14 +185,18 @@
             // Fast merge (no re-encode)
             L.push("ffmpeg ^");
             L.push(`-i "${videoUrl}" ^`);
-            L.push(`-i "${audioUrl}" ^`);
-            L.push(`-map 0:v:0 -map 1:a:0 -c copy ^`);
+            if (!single) L.push(`-i "${audioUrl}" ^`);
+            L.push(`-map 0:v:0 -map ${a}:a:0 -c copy ^`);
             L.push(`"${out}"`);
         }
         return L.join("\r\n");
     }
 
     function generateBat({ mode, videoUrl, audioUrl, baseName, skip, start, end }) {
+        // A literal % must be written as %% inside a .bat file
+        const esc = (url) => (url || "").replace(/%/g, "%%");
+        videoUrl = esc(videoUrl);
+        audioUrl = esc(audioUrl);
         const lines = [batHeader()];
         if (mode === "m4a") {
             lines.push(genM4A(audioUrl, `${baseName}.m4a`, skip, start, end));
@@ -212,6 +228,7 @@
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     }
 
     function tryGenerate() {
@@ -242,23 +259,61 @@
 
             downloadBatFile(bat, base);
             alert(`✅ BS DEV TOOLS: .bat created for "${base}" (${mode.toUpperCase()}${skip ? " • break removed" : ""}).\nDouble-click to run.`);
-            found.video = null;
-            found.audio = null;
         });
     }
 
     // ---------- Capture HLS requests ----------
-    const origOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function (method, url) {
-        if (/media_.*\.m3u8/i.test(url) || /video_.*\.m3u8/i.test(url)) {
+    // Reads the browser's resource timing log instead of patching XMLHttpRequest,
+    // so it works from the userscript sandbox in Firefox and Chrome, for XHR and fetch.
+    function handleUrl(url) {
+        if (seen.has(url)) return;
+        if (/^https?:.*\/media_\d+_[^/?]*\.mp4(\?|$)/i.test(url)) {
+            // Direct MP4 (what Firefox gets): one file serves as video and audio source
+            found.video = found.audio = url;
+            console.log("🎞️ MP4 URL found:", url);
+            seen.add(url);
+            openWhenReady();
+            return;
+        }
+        if (/(media|video)_.*\.m3u8/i.test(url)) {
             found.video = url;
             console.log("🎥 Video URL found:", url);
-            tryGenerate();
         } else if (/audio_.*\.m3u8/i.test(url)) {
             found.audio = url;
             console.log("🔊 Audio URL found:", url);
-            tryGenerate();
+        } else {
+            return;
         }
-        return origOpen.apply(this, arguments);
+        seen.add(url);
+        openWhenReady();
+    }
+
+    function openWhenReady() {
+        if (!document.body) {
+            document.addEventListener("DOMContentLoaded", openWhenReady, { once: true });
+            return;
+        }
+        if (!dialogOpen) tryGenerate();
+    }
+
+    new PerformanceObserver((list) => {
+        list.getEntries().forEach((entry) => handleUrl(entry.name));
+    }).observe({ type: "resource", buffered: true });
+
+    // A playing MP4 may not show up in the resource log until it has fully loaded,
+    // so also read the address straight from the <video> element.
+    const checkVideo = (e) => {
+        if (e.target instanceof HTMLMediaElement) handleUrl(e.target.currentSrc);
     };
+    ["loadstart", "loadedmetadata", "playing"].forEach((type) =>
+        document.addEventListener(type, checkVideo, true)
+    );
+    setInterval(() => {
+        document.querySelectorAll("video").forEach((v) => handleUrl(v.currentSrc));
+    }, 2000);
+
+    // Reopen the dialog from the Tampermonkey menu
+    GM_registerMenuCommand("Open download dialog", () => {
+        if (found.video || found.audio) openWhenReady();
+    });
 })();
